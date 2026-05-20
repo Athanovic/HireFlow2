@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Navbar from "./components/Navbar";
 
 import Home from "./pages/Home";
+import ApplyJobPage from "./pages/ApplyJob";
 import JobDetails from "./pages/JobDetails";
 
 import {
@@ -37,6 +38,7 @@ const VALID_PAGES = new Set([
   "news",
   "post-job",
   "cv-post",
+  "apply",
   "login",
   "signup",
   "register",
@@ -64,6 +66,9 @@ function prefersReducedMotion() {
 
 function App() {
   const [selectedJob, setSelectedJob] =
+    useState(null);
+
+  const [applyTarget, setApplyTarget] =
     useState(null);
 
   const [savedIds, setSavedIds] = useState(() => {
@@ -126,6 +131,7 @@ function App() {
 
   const scrollToJobs = useCallback(() => {
     setSelectedJob(null);
+    setApplyTarget(null);
 
     setActivePage("jobs");
 
@@ -179,6 +185,10 @@ function App() {
 
       setSelectedJob(null);
 
+      if (safePage !== "apply") {
+        setApplyTarget(null);
+      }
+
       if (safePage === "jobs") {
         scrollToJobs();
         return;
@@ -206,6 +216,8 @@ function App() {
 
       setActivePage("jobs");
 
+      setApplyTarget(null);
+
       setSelectedJob(job);
 
       scrollToTop();
@@ -215,9 +227,39 @@ function App() {
 
   const handleBackToJobs = useCallback(() => {
     setSelectedJob(null);
+    setApplyTarget(null);
 
     scrollToJobs();
   }, [scrollToJobs]);
+
+  const handleApplyToJob = useCallback(
+    (job, application = null) => {
+      const targetJob = job || null;
+
+      if (!targetJob?.id && !application?.jobId) return;
+
+      setSelectedJob(null);
+      setApplyTarget({
+        job: targetJob,
+        application,
+      });
+      setActivePage("apply");
+      scrollToTop();
+    },
+    [scrollToTop]
+  );
+
+  const handleBackToApplyJob = useCallback(() => {
+    if (applyTarget?.job) {
+      setActivePage("jobs");
+      setSelectedJob(applyTarget.job);
+      setApplyTarget(null);
+      scrollToTop();
+      return;
+    }
+
+    handleBackToJobs();
+  }, [applyTarget, handleBackToJobs, scrollToTop]);
 
   const handleCategorySelect = useCallback(
     (category) => {
@@ -233,7 +275,7 @@ function App() {
   );
 
   const currentNavbarPage =
-    selectedJob
+    selectedJob || activePage === "apply"
       ? "jobs"
       : activePage;
 
@@ -248,6 +290,7 @@ function App() {
           )}
           onSave={handleSave}
           onNavigate={handleNavigate}
+          onApply={handleApplyToJob}
         />
       );
     }
@@ -295,6 +338,7 @@ function App() {
         return (
           <ProfilePage
             onNavigate={handleNavigate}
+            onApplyJob={handleApplyToJob}
           />
         );
 
@@ -338,6 +382,17 @@ function App() {
         return (
           <CVPostPage
             onNavigate={handleNavigate}
+            onApplyJob={handleApplyToJob}
+          />
+        );
+
+      case "apply":
+        return (
+          <ApplyJobPage
+            job={applyTarget?.job}
+            application={applyTarget?.application}
+            onBack={handleBackToApplyJob}
+            onNavigate={handleNavigate}
           />
         );
 
@@ -361,6 +416,7 @@ function App() {
             onSelectJob={
               handleSelectJob
             }
+            onApplyJob={handleApplyToJob}
             onNavigate={handleNavigate}
             activeCategory={
               activeCategory
@@ -374,11 +430,16 @@ function App() {
   }, [
     activeCategory,
     activePage,
+    applyTarget,
     handleBackToJobs,
     handleCategorySelect,
+    handleApplyToJob,
+    handleBackToApplyJob,
     handleNavigate,
     handleSave,
     handleSelectJob,
+    jobsRefreshKey,
+    refreshJobs,
     savedIds,
     searchTerm,
     selectedJob,

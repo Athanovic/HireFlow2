@@ -4,10 +4,12 @@ import {
   createApiKey,
   createJob,
   deleteApplication,
+  deleteCv,
   deleteJob,
   fetchApiKeys,
   fetchApplications,
   fetchCv,
+  fetchJobById,
   fetchMyApplications,
   fetchMyJobs,
   revokeApiKey,
@@ -28,6 +30,30 @@ const emptyJob = {
   applyUrl: "",
   description: "",
 };
+
+const statusLabels = {
+  submitted: "Submitted",
+  reviewing: "In review",
+  accepted: "Accepted",
+  rejected: "Declined",
+};
+
+function statusLabel(status = "submitted") {
+  return statusLabels[status] || "Submitted";
+}
+
+function applicationToJob(application) {
+  if (!application) return null;
+
+  return {
+    id: application.jobId,
+    title: application.jobTitle,
+    company: application.company,
+    location: application.jobLocation,
+    source: "local",
+    postedByUserId: application.postedByUserId,
+  };
+}
 
 const content = {
   about: {
@@ -242,6 +268,7 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
   const [editingId, setEditingId] = useState(null);
   const [jobs, setJobs] = useState([]);
   const [applications, setApplications] = useState([]);
+  const [reviewingApplication, setReviewingApplication] = useState(null);
   const [message, setMessage] = useState("");
 
   const canPost = user?.role === "employer" || user?.role === "admin";
@@ -253,6 +280,14 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
     ]);
     setJobs(myJobs);
     setApplications(incoming);
+    setReviewingApplication((current) => {
+      if (!current) return null;
+
+      return (
+        incoming.find((application) => String(application.id) === String(current.id)) ||
+        null
+      );
+    });
   };
 
   useEffect(() => {
@@ -297,10 +332,10 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
     try {
       if (editingId) {
         await updateJob(editingId, payload);
-        setMessage("Job updated.");
+        setMessage("Job updated and refreshed in the job list.");
       } else {
         await createJob(payload);
-        setMessage("Job posted.");
+        setMessage("Job posted and added to the job list.");
       }
       resetForm();
       await loadWorkspace();
@@ -326,12 +361,34 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
   };
 
   const handleDelete = async (id) => {
-    await deleteJob(id);
-    await loadWorkspace();
-    if (onJobsChange) onJobsChange();
+    try {
+      await deleteJob(id);
+      await loadWorkspace();
+      setMessage("Job removed from the job list.");
+      if (onJobsChange) onJobsChange();
+    } catch (error) {
+      setMessage(error.message);
+    }
   };
 
-  const groupedApplications = applications.slice(0, 8);
+  const applicationCounts = applications.reduce((counts, application) => {
+    const key = String(application.jobId);
+    counts[key] = (counts[key] || 0) + 1;
+    return counts;
+  }, {});
+
+  const handleStatusChange = async (application, status) => {
+    try {
+      const updated = await updateApplicationStatus(application.id, status);
+      await loadWorkspace();
+      setReviewingApplication(updated || { ...application, status });
+      setMessage(`Application marked ${statusLabel(status).toLowerCase()}.`);
+    } catch (error) {
+      setMessage(error.message);
+    }
+  };
+
+  const groupedApplications = applications.slice(0, 12);
 
   return (
     <div className="workspace-page workspace-page--split">
@@ -410,9 +467,25 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
             <div className="table-row" key={job.id}>
               <div>
                 <strong>{job.title}</strong>
-                <small>{job.company}  -  {job.location}</small>
+                <small>
+                  {job.company}  -  {job.location}  -  {applicationCounts[String(job.id)] || 0} applications
+                </small>
               </div>
               <div className="button-row">
+                {(applicationCounts[String(job.id)] || 0) > 0 && (
+                  <button
+                    className="btn btn--outline"
+                    type="button"
+                    onClick={() => {
+                      const application = applications.find((item) => {
+                        return String(item.jobId) === String(job.id);
+                      });
+                      setReviewingApplication(application || null);
+                    }}
+                  >
+                    Applications
+                  </button>
+                )}
                 <button className="btn btn--outline" type="button" onClick={() => handleEdit(job)}>
                   Edit
                 </button>
@@ -427,25 +500,100 @@ export function PostJobPage({ onNavigate, onJobsChange }) {
 
         <div className="divider" />
         <p className="eyebrow">Applications</p>
+        {reviewingApplication && (
+          <div className="review-panel">
+            <div className="review-panel__heading">
+              <div>
+                <p className="eyebrow">Review packet</p>
+                <h3>{reviewingApplication.applicantName || "Applicant"}</h3>
+                <small>
+                  {reviewingApplication.jobTitle}  -  {reviewingApplication.company}
+                </small>
+              </div>
+              <span className={`status-pill status-pill--${reviewingApplication.status}`}>
+                {statusLabel(reviewingApplication.status)}
+              </span>
+            </div>
+
+            <dl className="review-facts">
+              <div>
+                <dt>Email</dt>
+                <dd>{reviewingApplication.applicantEmail || "Not shared"}</dd>
+              </div>
+              <div>
+                <dt>Phone</dt>
+                <dd>{reviewingApplication.cvPhone || "Not shared"}</dd>
+              </div>
+              <div>
+                <dt>Current role</dt>
+                <dd>{reviewingApplication.cvCurrentRole || "Not shared"}</dd>
+              </div>
+              <div>
+                <dt>CV</dt>
+                <dd>{reviewingApplication.cvFileName || "No CV file"}</dd>
+              </div>
+            </dl>
+
+            <div className="review-section">
+              <strong>Cover letter</strong>
+              <p>{reviewingApplication.coverLetter || "No cover letter was added."}</p>
+            </div>
+            <div className="review-section">
+              <strong>Skills</strong>
+              <p>{reviewingApplication.cvSkills || "No skills were added."}</p>
+            </div>
+            <div className="review-section">
+              <strong>Summary</strong>
+              <p>{reviewingApplication.cvSummary || "No summary was added."}</p>
+            </div>
+
+            <div className="button-row">
+              <button
+                className="btn btn--outline"
+                type="button"
+                onClick={() => handleStatusChange(reviewingApplication, "reviewing")}
+              >
+                Mark reviewing
+              </button>
+              <button
+                className="btn btn--primary"
+                type="button"
+                onClick={() => handleStatusChange(reviewingApplication, "accepted")}
+              >
+                Accept
+              </button>
+              <button
+                className="btn btn--danger"
+                type="button"
+                onClick={() => handleStatusChange(reviewingApplication, "rejected")}
+              >
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
         <div className="table-list">
           {groupedApplications.map((application) => (
             <div className="table-row" key={application.id}>
               <div>
                 <strong>{application.applicantName || "Applicant"}</strong>
-                <small>{application.jobTitle}  -  {application.status}</small>
+                <small>
+                  {application.jobTitle}  -  {statusLabel(application.status)}
+                  {application.cvFileName ? `  -  CV: ${application.cvFileName}` : "  -  No CV file"}
+                </small>
               </div>
-              <select
-                value={application.status}
-                onChange={async (event) => {
-                  await updateApplicationStatus(application.id, event.target.value);
-                  await loadWorkspace();
-                }}
-              >
-                <option value="submitted">Submitted</option>
-                <option value="reviewing">Reviewing</option>
-                <option value="accepted">Accepted</option>
-                <option value="rejected">Rejected</option>
-              </select>
+              <div className="button-row">
+                <span className={`status-pill status-pill--${application.status}`}>
+                  {statusLabel(application.status)}
+                </span>
+                <button
+                  className="btn btn--outline"
+                  type="button"
+                  onClick={() => setReviewingApplication(application)}
+                >
+                  Review
+                </button>
+              </div>
             </div>
           ))}
           {groupedApplications.length === 0 && <p className="empty-copy">No applications yet.</p>}
@@ -459,7 +607,7 @@ export function CVPostPage(props) {
   return <ProfilePage {...props} />;
 }
 
-export function ProfilePage({ onNavigate }) {
+export function ProfilePage({ onNavigate, onApplyJob }) {
   const { user, isAuthenticated } = useAuth();
   const [profile, setProfile] = useState({
     fullName: "",
@@ -472,6 +620,8 @@ export function ProfilePage({ onNavigate }) {
   });
   const [applications, setApplications] = useState([]);
   const [message, setMessage] = useState("");
+  const [savedCv, setSavedCv] = useState(null);
+  const [cvFile, setCvFile] = useState(null);
 
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -479,6 +629,7 @@ export function ProfilePage({ onNavigate }) {
     fetchCv()
       .then((data) => {
         if (data) {
+          setSavedCv(data);
           setProfile({
             fullName: data.fullName || user?.name || "",
             email: data.email || user?.email || "",
@@ -489,6 +640,7 @@ export function ProfilePage({ onNavigate }) {
             expectedSalary: data.expectedSalary || "",
           });
         } else {
+          setSavedCv(null);
           setProfile((current) => ({
             ...current,
             fullName: user?.name || "",
@@ -513,16 +665,66 @@ export function ProfilePage({ onNavigate }) {
     event.preventDefault();
 
     try {
-      await saveCv(profile);
-      setMessage("Profile saved.");
+      const payload = new FormData();
+
+      Object.entries(profile).forEach(([key, value]) => {
+        payload.append(key, value || "");
+      });
+
+      if (cvFile) {
+        payload.append("cvFile", cvFile);
+      }
+
+      const saved = await saveCv(payload);
+      setSavedCv(saved);
+      setCvFile(null);
+      setMessage(cvFile ? "CV submitted and profile saved." : "Profile saved.");
+      setApplications(await fetchMyApplications());
     } catch (error) {
       setMessage(error.message);
     }
   };
 
   const handleWithdraw = async (id) => {
-    await deleteApplication(id);
-    setApplications(await fetchMyApplications());
+    try {
+      await deleteApplication(id);
+      setApplications(await fetchMyApplications());
+      setMessage("Application withdrawn.");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  };
+
+  const handleDeleteCv = async () => {
+    try {
+      await deleteCv();
+      setSavedCv(null);
+      setCvFile(null);
+      setProfile({
+        fullName: user?.name || "",
+        email: user?.email || "",
+        phone: "",
+        currentRole: "",
+        skills: "",
+        summary: "",
+        expectedSalary: "",
+      });
+      setApplications(await fetchMyApplications());
+      setMessage("CV and profile details deleted.");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  };
+
+  const handleUpdateApplication = async (application) => {
+    if (!onApplyJob) return;
+
+    try {
+      const job = await fetchJobById(application.jobId);
+      onApplyJob(job || applicationToJob(application), application);
+    } catch {
+      onApplyJob(applicationToJob(application), application);
+    }
   };
 
   return (
@@ -560,9 +762,31 @@ export function ProfilePage({ onNavigate }) {
             Summary
             <textarea value={profile.summary} onChange={(event) => setField("summary", event.target.value)} rows="5" />
           </label>
-          <button className="btn btn--primary job-form__wide" type="submit">
-            Save profile
-          </button>
+          <label className="job-form__wide">
+            CV file
+            <input
+              type="file"
+              accept=".pdf,.doc,.docx,.txt,.rtf"
+              onChange={(event) => setCvFile(event.target.files?.[0] || null)}
+            />
+            <small className="input-help">
+              {cvFile
+                ? `Ready to submit: ${cvFile.name}`
+                : savedCv?.hasFile
+                  ? `Current CV: ${savedCv.fileName}`
+                  : "Upload a PDF, DOC, DOCX, TXT, or RTF CV."}
+            </small>
+          </label>
+          <div className="button-row job-form__wide">
+            <button className="btn btn--primary" type="submit">
+              {savedCv ? "Update CV" : "Submit CV"}
+            </button>
+            {savedCv && (
+              <button className="btn btn--danger" type="button" onClick={handleDeleteCv}>
+                Delete CV
+              </button>
+            )}
+          </div>
         </form>
         {message && <p className="form-message">{message}</p>}
       </section>
@@ -575,11 +799,26 @@ export function ProfilePage({ onNavigate }) {
             <div className="table-row" key={application.id}>
               <div>
                 <strong>{application.jobTitle}</strong>
-                <small>{application.company}  -  {application.status}</small>
+                <small>
+                  {application.company}  -  {statusLabel(application.status)}
+                  {application.cvFileName ? `  -  CV: ${application.cvFileName}` : ""}
+                </small>
               </div>
-              <button className="btn btn--danger" type="button" onClick={() => handleWithdraw(application.id)}>
-                Withdraw
-              </button>
+              <div className="button-row">
+                <span className={`status-pill status-pill--${application.status}`}>
+                  {statusLabel(application.status)}
+                </span>
+                <button
+                  className="btn btn--outline"
+                  type="button"
+                  onClick={() => handleUpdateApplication(application)}
+                >
+                  Update
+                </button>
+                <button className="btn btn--danger" type="button" onClick={() => handleWithdraw(application.id)}>
+                  Withdraw
+                </button>
+              </div>
             </div>
           ))}
           {applications.length === 0 && <p className="empty-copy">No applications submitted yet.</p>}

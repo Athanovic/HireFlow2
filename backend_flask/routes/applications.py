@@ -28,6 +28,12 @@ def serialize_application(row) -> dict[str, Any]:
         "jobLocation": app.get("job_location"),
         "applicantName": app.get("applicant_name"),
         "applicantEmail": app.get("applicant_email"),
+        "cvFileName": app.get("cv_file_name") or "",
+        "cvCurrentRole": app.get("cv_current_role") or "",
+        "cvSkills": app.get("cv_skills") or "",
+        "cvSummary": app.get("cv_summary") or "",
+        "cvPhone": app.get("cv_phone") or "",
+        "cvExpectedSalary": app.get("cv_expected_salary") or "",
         "postedByUserId": app.get("employer_id"),
     }
 
@@ -43,10 +49,17 @@ def application_query(where_sql: str = "", values: tuple[Any, ...] = ()):
                 jobs.location AS job_location,
                 jobs.employer_id,
                 users.full_name AS applicant_name,
-                users.email AS applicant_email
+                users.email AS applicant_email,
+                cvs.original_filename AS cv_file_name,
+                cvs.current_role AS cv_current_role,
+                cvs.skills AS cv_skills,
+                cvs.summary AS cv_summary,
+                cvs.phone AS cv_phone,
+                cvs.expected_salary AS cv_expected_salary
             FROM applications
             JOIN jobs ON jobs.id = applications.job_id
             JOIN users ON users.id = applications.user_id
+            LEFT JOIN cvs ON cvs.id = applications.cv_id
             {where_sql}
             ORDER BY datetime(applications.created_at) DESC, applications.id DESC
             """,
@@ -127,6 +140,52 @@ def list_applications():
         rows = application_query("WHERE applications.user_id = ?", (user["id"],))
 
     return jsonify({"data": [serialize_application(row) for row in rows]})
+
+
+@applications_bp.patch("/<int:application_id>")
+@token_required
+def update_application(application_id: int):
+    user = get_current_user()
+    data = request.get_json(silent=True) or {}
+    cover_letter = str(data.get("coverLetter") or data.get("cover_letter") or "").strip()
+
+    with get_db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT applications.*, jobs.employer_id
+            FROM applications
+            JOIN jobs ON jobs.id = applications.job_id
+            WHERE applications.id = ?
+            """,
+            (application_id,),
+        ).fetchone()
+
+        if not row:
+            return jsonify({"error": "Application not found"}), 404
+
+        if row["user_id"] != user["id"] and user["role"] != "admin":
+            return jsonify({"error": "You can only update your own applications"}), 403
+
+        cv = conn.execute(
+            "SELECT id FROM cvs WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (row["user_id"],),
+        ).fetchone()
+
+        conn.execute(
+            """
+            UPDATE applications
+            SET cover_letter = ?, cv_id = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (cover_letter, cv["id"] if cv else row["cv_id"], application_id),
+        )
+
+    updated = application_query("WHERE applications.id = ?", (application_id,))[0]
+
+    return jsonify({
+        "message": "Application updated",
+        "data": serialize_application(updated),
+    })
 
 
 @applications_bp.patch("/<int:application_id>/status")

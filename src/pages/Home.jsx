@@ -5,7 +5,7 @@ import Filters from "../components/Filters";
 import JobList from "../components/JobList";
 import Loader from "../components/Loader";
 import SearchBar from "../components/SearchBar";
-import { applyToJob, fetchJobs, filterJobs, openApplyUrl } from "../services/api";
+import { deleteJob, fetchJobs, filterJobs, openApplyUrl } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 
 function initials(name = "HireFlow") {
@@ -39,6 +39,7 @@ function Home({
   savedIds,
   onSave,
   onSelectJob,
+  onApplyJob,
   onNavigate,
   activeCategory,
   setActiveCategory,
@@ -97,16 +98,42 @@ function Home({
 
     if (job.source !== "local") {
       openApplyUrl(job);
+      setNotice("Opened the external application link.");
       return;
     }
 
-    try {
-      await applyToJob(job.id, `I am interested in ${job.title} at ${job.company}.`);
-      setNotice("Application submitted and saved to your profile.");
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Could not submit application.");
-    }
+    onApplyJob?.(job);
   };
+
+  const canDeleteJob = useCallback(
+    (job) => {
+      if (!isAuthenticated || !job) return false;
+      if (user?.role === "admin") return job.source === "local";
+
+      return (
+        job.source === "local" &&
+        (!job.postedByUserId || String(job.postedByUserId) === String(user?.id))
+      );
+    },
+    [isAuthenticated, user]
+  );
+
+  const handleDeleteJob = useCallback(
+    async (job) => {
+      if (!canDeleteJob(job)) return;
+
+      try {
+        await deleteJob(job.id);
+        setJobs((currentJobs) => {
+          return currentJobs.filter((currentJob) => String(currentJob.id) !== String(job.id));
+        });
+        setNotice("Job removed from the live list.");
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : "Could not remove this job.");
+      }
+    },
+    [canDeleteJob]
+  );
 
   return (
     <div className="feed-shell">
@@ -225,6 +252,8 @@ function Home({
               onSave={onSave}
               onSelect={onSelectJob}
               onApply={handleApply}
+              onDelete={handleDeleteJob}
+              canDeleteJob={canDeleteJob}
             />
           </>
         )}

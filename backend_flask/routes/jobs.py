@@ -11,7 +11,41 @@ from ..auth_utils import get_current_user, get_db_connection, require_roles, tok
 
 jobs_bp = Blueprint("jobs", __name__)
 
-REMOTIVE_API_URL = "https://api.remotive.com/v1/remote-jobs"
+REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
+
+
+def map_public_category(category: str = "", title: str = "", tags: list[str] | None = None) -> str:
+    combined = " ".join([category, title, *(tags or [])]).lower()
+
+    if any(term in combined for term in [
+        "software",
+        "engineer",
+        "developer",
+        "frontend",
+        "backend",
+        "devops",
+        "react",
+        "node",
+        "python",
+    ]):
+        return "engineering"
+
+    if any(term in combined for term in ["design", "designer", "ux", "ui", "brand"]):
+        return "design"
+
+    if any(term in combined for term in ["marketing", "seo", "content", "growth", "social"]):
+        return "marketing"
+
+    if any(term in combined for term in ["data", "analytics", "analyst", "machine learning", "ai", "ml"]):
+        return "digital"
+
+    if any(term in combined for term in ["manager", "management", "product", "project", "operations"]):
+        return "management"
+
+    if any(term in combined for term in ["finance", "account", "sales", "business"]):
+        return "finance"
+
+    return "development"
 
 
 def fetch_public_jobs(search: str = "", limit: int = 40) -> list[dict]:
@@ -26,18 +60,25 @@ def fetch_public_jobs(search: str = "", limit: int = 40) -> list[dict]:
 
         jobs = []
         for job in data.get("jobs", []):
+            tags = parse_tags(job.get("tags"))
+            category = map_public_category(
+                clean_text(job.get("category")),
+                clean_text(job.get("title")),
+                tags,
+            )
+
             jobs.append({
                 "id": f"remotive_{job.get('id')}",
                 "external_id": job.get("id"),
                 "source": "remotive",
                 "title": job.get("title", ""),
                 "company": job.get("company_name", ""),
-                "category": job.get("job_type", "").lower() or "engineering",
-                "job_type": "remote",
+                "category": category,
+                "job_type": job.get("job_type") or "remote",
                 "location": "Remote",
                 "salary": "",
                 "description": job.get("description", "No description available."),
-                "tags": [job.get("job_type", "")] if job.get("job_type") else [],
+                "tags": tags,
                 "posted_at": job.get("publication_date"),
                 "apply_url": job.get("url", ""),
                 "featured": False,

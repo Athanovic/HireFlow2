@@ -1,5 +1,9 @@
 const REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs";
 const DEFAULT_TIMEOUT = 12000;
+const LOCAL_JOBS_KEY = "hireflow_local_jobs";
+const LOCAL_CVS_KEY = "hireflow_local_cvs";
+const LOCAL_APPLICATIONS_KEY = "hireflow_local_applications";
+const APPLICATION_STATUSES = new Set(["submitted", "reviewing", "accepted", "rejected"]);
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(
   /\/$/,
@@ -12,6 +16,37 @@ export const USER_KEY = "authUser";
 export const apiUrl = (path = "") => {
   const safePath = path.startsWith("/") ? path : `/${path}`;
   return `${API_BASE_URL}${safePath}`;
+};
+
+const hasBackendApi = () => Boolean(API_BASE_URL) || import.meta.env.DEV;
+
+const canUseStorage = () => {
+  return typeof window !== "undefined" && Boolean(window.localStorage);
+};
+
+const readStoredJson = (key, fallback) => {
+  if (!canUseStorage()) return fallback;
+
+  try {
+    const stored = localStorage.getItem(key);
+    return stored ? JSON.parse(stored) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const writeStoredJson = (key, value) => {
+  if (!canUseStorage()) return;
+
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage can be unavailable in private or locked-down browser contexts.
+  }
+};
+
+const getStoredUser = () => {
+  return readStoredJson(USER_KEY, null) || readStoredJson("hireflow_user", null);
 };
 
 export const getAuthToken = () => {
@@ -85,6 +120,7 @@ export const stripHtml = (html = "") => {
 export const normalizeType = (type = "") => {
   const value = safeText(type).toLowerCase().replace(/[_\s-]/g, "");
 
+  if (value === "all" || value === "alltypes" || value === "any") return "all";
   if (value.includes("fulltime") || value === "full") return "full-time";
   if (value.includes("contract")) return "contract";
   if (value.includes("parttime") || value === "part") return "part-time";
@@ -453,6 +489,9 @@ const normalizeJob = (job = {}) => {
   const company = safeText(job.company || job.company_name, "Unknown Company");
   const tags = normalizeTags(job.tags).slice(0, 5);
   const rawCategory = safeText(job.rawCategory || job.category, "General");
+  const source = safeText(job.source, "Remotive");
+  const createdAt = job.createdAt || job.created_at || job.publication_date || "";
+  const updatedAt = job.updatedAt || job.updated_at || createdAt;
 
   return {
     id:
@@ -462,9 +501,10 @@ const normalizeJob = (job = {}) => {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/(^-|-$)/g, ""),
 
+    externalId: job.externalId || job.external_id || "",
     title,
     company,
-    companyLogo: safeText(job.companyLogo || job.company_logo, ""),
+    companyLogo: safeText(job.companyLogo || job.company_logo || job.company_logo_url, ""),
     category: job.category
       ? mapCategory(job.category, title, tags)
       : mapCategory(rawCategory, title, tags),
@@ -481,15 +521,543 @@ const normalizeJob = (job = {}) => {
         : fullDescription || "No description available yet.",
     fullDescription: fullDescription || "No description available yet.",
     url: isValidUrl(job.url) ? safeText(job.url) : "",
-    applicationUrl: isValidUrl(job.applicationUrl)
-      ? safeText(job.applicationUrl)
+    applicationUrl: isValidUrl(job.applicationUrl || job.application_url)
+      ? safeText(job.applicationUrl || job.application_url)
       : "",
-    applyUrl: isValidUrl(job.applyUrl) ? safeText(job.applyUrl) : "",
+    applyUrl: isValidUrl(job.applyUrl || job.apply_url) ? safeText(job.applyUrl || job.apply_url) : "",
     tags,
-    postedAt: job.postedAt || formatDate(job.publication_date),
-    source: job.source || "Remotive",
+    postedAt: job.postedAt || job.posted_at || formatDate(job.publication_date),
+    source,
+    sourceName: job.sourceName || job.source_name || (source === "local" ? "HireFlow" : source),
     featured: Boolean(job.featured),
+    postedByUserId: job.postedByUserId ?? job.posted_by_user_id ?? job.employer_id ?? null,
+    createdAt,
+    updatedAt,
+    isLocalDraft: Boolean(job.isLocalDraft || job.is_local_draft || job.storage === "browser"),
   };
+};
+
+const jobTime = (job = {}) => {
+  const values = [
+    job.updatedAt,
+    job.createdAt,
+    job.postedAt,
+    job.publication_date,
+    job.updated_at,
+    job.created_at,
+    job.posted_at,
+  ];
+
+  for (const value of values) {
+    if (!value || value === "Just now" || value === "Today") continue;
+
+    const time = new Date(value).getTime();
+    if (!Number.isNaN(time)) return time;
+  }
+
+  return job.postedAt === "Just now" || job.postedAt === "Today" ? Date.now() : 0;
+};
+
+const sortJobsByFreshness = (jobs = []) => {
+  return [...jobs].sort((left, right) => jobTime(right) - jobTime(left));
+};
+
+const isLocalJobId = (id) => String(id || "").startsWith("local-job-");
+
+const readLocalJobs = () => {
+  const jobs = readStoredJson(LOCAL_JOBS_KEY, []);
+
+  return sortJobsByFreshness(Array.isArray(jobs) ? jobs.map(normalizeJob) : []);
+};
+
+const readMyLocalJobs = () => {
+  const currentUser = getStoredUser();
+  const currentUserId = currentUser?.id;
+
+  if (!currentUserId) return readLocalJobs();
+
+  return readLocalJobs().filter((job) => {
+    return !job.postedByUserId || String(job.postedByUserId) === String(currentUserId);
+  });
+};
+
+const writeLocalJobs = (jobs = []) => {
+  writeStoredJson(LOCAL_JOBS_KEY, sortJobsByFreshness(jobs.map(normalizeJob)));
+};
+
+const localJobFromPayload = (payload = {}, existingJob = {}) => {
+  const now = new Date().toISOString();
+  const currentUser = getStoredUser();
+  const description = payload.description || payload.fullDescription || existingJob.fullDescription || "";
+
+  return normalizeJob({
+    ...existingJob,
+    ...payload,
+    id:
+      existingJob.id ||
+      `local-job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    source: "local",
+    sourceName: "HireFlow",
+    storage: "browser",
+    jobType: payload.jobType || payload.job_type || existingJob.jobType || "remote",
+    description,
+    fullDescription: description,
+    tags: normalizeTags(payload.tags ?? existingJob.tags),
+    postedAt: existingJob.postedAt || "Just now",
+    createdAt: existingJob.createdAt || now,
+    updatedAt: now,
+    postedByUserId: existingJob.postedByUserId || currentUser?.id || null,
+    isLocalDraft: true,
+  });
+};
+
+const createLocalJob = (payload = {}) => {
+  const job = localJobFromPayload(payload);
+  writeLocalJobs([job, ...readLocalJobs()]);
+  return job;
+};
+
+const updateLocalJob = (id, payload = {}) => {
+  const jobs = readLocalJobs();
+  const index = jobs.findIndex((job) => String(job.id) === String(id));
+
+  if (index === -1) {
+    throw new Error("Job was not found in this browser.");
+  }
+
+  const updatedJob = localJobFromPayload(payload, jobs[index]);
+  const nextJobs = [...jobs];
+  nextJobs[index] = updatedJob;
+  writeLocalJobs(nextJobs);
+
+  return updatedJob;
+};
+
+const deleteLocalJob = (id) => {
+  const jobs = readLocalJobs();
+  const nextJobs = jobs.filter((job) => String(job.id) !== String(id));
+  writeLocalJobs(nextJobs);
+
+  return jobs.length !== nextJobs.length;
+};
+
+const normalizeApplicationStatus = (status = "submitted") => {
+  const value = safeText(status, "submitted").trim().toLowerCase();
+
+  if (value === "declined") return "rejected";
+
+  return APPLICATION_STATUSES.has(value) ? value : "submitted";
+};
+
+const normalizeApplication = (application = {}) => {
+  const now = new Date().toISOString();
+
+  return {
+    id: application.id,
+    userId: application.userId ?? application.user_id ?? "",
+    jobId: application.jobId ?? application.job_id ?? "",
+    cvId: application.cvId ?? application.cv_id ?? null,
+    coverLetter: safeText(application.coverLetter || application.cover_letter, ""),
+    status: normalizeApplicationStatus(application.status),
+    createdAt: application.createdAt || application.created_at || now,
+    updatedAt: application.updatedAt || application.updated_at || application.createdAt || now,
+    jobTitle: safeText(application.jobTitle || application.job_title, "Selected job"),
+    company: safeText(application.company, "HireFlow"),
+    jobLocation: safeText(application.jobLocation || application.job_location, "Remote"),
+    applicantName: safeText(application.applicantName || application.applicant_name, "Applicant"),
+    applicantEmail: safeText(application.applicantEmail || application.applicant_email, ""),
+    cvFileName: safeText(application.cvFileName || application.cv_file_name, ""),
+    cvCurrentRole: safeText(application.cvCurrentRole || application.cv_current_role, ""),
+    cvSkills: safeText(application.cvSkills || application.cv_skills, ""),
+    cvSummary: safeText(application.cvSummary || application.cv_summary, ""),
+    cvPhone: safeText(application.cvPhone || application.cv_phone, ""),
+    cvExpectedSalary: safeText(
+      application.cvExpectedSalary || application.cv_expected_salary,
+      ""
+    ),
+    postedByUserId: application.postedByUserId ?? application.employer_id ?? null,
+    storage: application.storage || "",
+  };
+};
+
+const getCurrentUserId = () => {
+  const currentUser = getStoredUser();
+  return currentUser?.id === undefined || currentUser?.id === null
+    ? ""
+    : String(currentUser.id);
+};
+
+const isFormDataPayload = (payload) => {
+  return typeof FormData !== "undefined" && payload instanceof FormData;
+};
+
+const isFileValue = (value) => {
+  return typeof File !== "undefined" && value instanceof File;
+};
+
+const formDataToObject = (payload) => {
+  if (!isFormDataPayload(payload)) return payload || {};
+
+  const data = {};
+
+  payload.forEach((value, key) => {
+    if (isFileValue(value)) {
+      if (value.name) {
+        data[key] = {
+          name: value.name,
+          size: value.size,
+          type: value.type,
+          lastModified: value.lastModified,
+        };
+      }
+      return;
+    }
+
+    data[key] = value;
+  });
+
+  return data;
+};
+
+const normalizeLocalCv = (cv = {}) => {
+  const currentUser = getStoredUser();
+  const now = new Date().toISOString();
+  const userId = cv.userId ?? cv.user_id ?? currentUser?.id ?? "";
+  const fileName = safeText(cv.fileName || cv.file_name || cv.original_filename, "");
+
+  return {
+    id: cv.id || `local-cv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    userId,
+    fullName: safeText(cv.fullName || cv.full_name || currentUser?.name || ""),
+    email: safeText(cv.email || currentUser?.email || ""),
+    phone: safeText(cv.phone, ""),
+    currentRole: safeText(cv.currentRole || cv.current_role, ""),
+    skills: safeText(cv.skills, ""),
+    summary: safeText(cv.summary, ""),
+    expectedSalary: safeText(cv.expectedSalary || cv.expected_salary, ""),
+    fileName: fileName || "profile.json",
+    fileSize: Number(cv.fileSize || cv.file_size || 0),
+    fileType: safeText(cv.fileType || cv.file_type, ""),
+    hasFile: Boolean(cv.hasFile || (fileName && fileName !== "profile.json")),
+    storage: "browser",
+    createdAt: cv.createdAt || cv.created_at || now,
+    updatedAt: now,
+  };
+};
+
+const readLocalCvs = () => {
+  const cvs = readStoredJson(LOCAL_CVS_KEY, []);
+  return Array.isArray(cvs) ? cvs.map(normalizeLocalCv) : [];
+};
+
+const writeLocalCvs = (cvs = []) => {
+  writeStoredJson(LOCAL_CVS_KEY, cvs.map(normalizeLocalCv));
+};
+
+const readMyLocalCv = () => {
+  const currentUserId = getCurrentUserId();
+  if (!currentUserId) return null;
+
+  return (
+    readLocalCvs()
+      .filter((cv) => String(cv.userId) === currentUserId)
+      .sort((left, right) => jobTime(right) - jobTime(left))[0] || null
+  );
+};
+
+const localCvFromPayload = (payload = {}, existingCv = {}) => {
+  const data = formDataToObject(payload);
+  const cvFile = data.cvFile || data.cv || data.resume;
+  const fileName = safeText(cvFile?.name || data.fileName || existingCv.fileName, "");
+  const currentUser = getStoredUser();
+
+  return normalizeLocalCv({
+    ...existingCv,
+    ...data,
+    userId: existingCv.userId || currentUser?.id,
+    fullName: data.fullName || data.full_name || existingCv.fullName || currentUser?.name,
+    email: data.email || existingCv.email || currentUser?.email,
+    fileName: fileName || existingCv.fileName || "profile.json",
+    fileSize: cvFile?.size || existingCv.fileSize || 0,
+    fileType: cvFile?.type || existingCv.fileType || "",
+    hasFile: Boolean(fileName || existingCv.hasFile),
+  });
+};
+
+const saveLocalCv = (payload = {}) => {
+  const currentUserId = getCurrentUserId();
+
+  if (!currentUserId) {
+    throw new Error("Sign in before submitting your CV.");
+  }
+
+  const cvs = readLocalCvs();
+  const index = cvs.findIndex((cv) => String(cv.userId) === currentUserId);
+  const cv = localCvFromPayload(payload, index >= 0 ? cvs[index] : {});
+  const nextCvs = [...cvs];
+
+  if (index >= 0) {
+    nextCvs[index] = cv;
+  } else {
+    nextCvs.push(cv);
+  }
+
+  writeLocalCvs(nextCvs);
+  return cv;
+};
+
+const deleteLocalCv = () => {
+  const currentUserId = getCurrentUserId();
+
+  if (!currentUserId) {
+    throw new Error("Sign in before deleting your CV.");
+  }
+
+  const nextCvs = readLocalCvs().filter((cv) => String(cv.userId) !== currentUserId);
+  writeLocalCvs(nextCvs);
+
+  const nextApplications = readLocalApplications().map((application) => {
+    if (String(application.userId) !== currentUserId) return application;
+
+    return normalizeApplication({
+      ...application,
+      cvId: null,
+      cvFileName: "",
+      cvCurrentRole: "",
+      cvSkills: "",
+      cvSummary: "",
+      cvPhone: "",
+      cvExpectedSalary: "",
+      updatedAt: new Date().toISOString(),
+    });
+  });
+
+  writeLocalApplications(nextApplications);
+
+  return true;
+};
+
+const readLocalApplications = () => {
+  const applications = readStoredJson(LOCAL_APPLICATIONS_KEY, []);
+  return Array.isArray(applications) ? applications.map(normalizeApplication) : [];
+};
+
+const writeLocalApplications = (applications = []) => {
+  writeStoredJson(LOCAL_APPLICATIONS_KEY, applications.map(normalizeApplication));
+};
+
+const findLocalJob = (jobOrId) => {
+  if (jobOrId && typeof jobOrId === "object") return normalizeJob(jobOrId);
+
+  return (
+    readLocalJobs().find((job) => String(job.id) === String(jobOrId)) ||
+    getJobById(jobOrId) ||
+    null
+  );
+};
+
+const applicationPayload = (payload = "") => {
+  if (typeof payload === "string") return { coverLetter: payload };
+  if (!payload || typeof payload !== "object") return {};
+
+  return payload;
+};
+
+const cvSnapshot = (cv, currentUser = {}) => {
+  return {
+    cvId: cv?.id || null,
+    applicantName:
+      cv?.fullName ||
+      currentUser.name ||
+      currentUser.full_name ||
+      currentUser.username ||
+      "Applicant",
+    applicantEmail: cv?.email || currentUser.email || "",
+    cvFileName: cv?.hasFile ? cv.fileName : "",
+    cvCurrentRole: cv?.currentRole || "",
+    cvSkills: cv?.skills || "",
+    cvSummary: cv?.summary || "",
+    cvPhone: cv?.phone || "",
+    cvExpectedSalary: cv?.expectedSalary || "",
+  };
+};
+
+const createLocalApplication = (jobOrId, payload = "") => {
+  const currentUser = getStoredUser();
+
+  if (!currentUser?.id) {
+    throw new Error("Sign in before applying so HireFlow can track your application.");
+  }
+
+  const job = findLocalJob(jobOrId);
+  const jobId = job?.id ?? jobOrId;
+
+  if (!jobId) {
+    throw new Error("Valid jobId is required.");
+  }
+
+  const applications = readLocalApplications();
+  const existing = applications.find((application) => {
+    return (
+      String(application.userId) === String(currentUser.id) &&
+      String(application.jobId) === String(jobId)
+    );
+  });
+
+  if (existing) {
+    const error = new Error("Already applied for this job.");
+    error.status = 409;
+    throw error;
+  }
+
+  const cv = readMyLocalCv();
+  const now = new Date().toISOString();
+  const data = applicationPayload(payload);
+  const application = normalizeApplication({
+    id: `local-application-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    userId: currentUser.id,
+    jobId,
+    coverLetter: safeText(data.coverLetter || data.cover_letter),
+    status: "submitted",
+    createdAt: now,
+    updatedAt: now,
+    jobTitle: job?.title || "Selected job",
+    company: job?.company || "HireFlow",
+    jobLocation: job?.location || "Remote",
+    ...cvSnapshot(cv, currentUser),
+    postedByUserId: job?.postedByUserId || null,
+    storage: "browser",
+  });
+
+  writeLocalApplications([application, ...applications]);
+
+  return application;
+};
+
+const readMyLocalApplications = () => {
+  const currentUserId = getCurrentUserId();
+  if (!currentUserId) return [];
+
+  return readLocalApplications().filter((application) => {
+    return String(application.userId) === currentUserId;
+  });
+};
+
+const readVisibleLocalApplications = () => {
+  const currentUser = getStoredUser();
+  if (!currentUser?.id) return [];
+
+  const applications = readLocalApplications();
+  if (currentUser.role === "admin") return applications;
+
+  if (currentUser.role === "employer") {
+    const ownedJobIds = new Set(
+      readLocalJobs()
+        .filter((job) => String(job.postedByUserId) === String(currentUser.id))
+        .map((job) => String(job.id))
+    );
+
+    return applications.filter((application) => {
+      return (
+        String(application.postedByUserId) === String(currentUser.id) ||
+        ownedJobIds.has(String(application.jobId))
+      );
+    });
+  }
+
+  return readMyLocalApplications();
+};
+
+const updateLocalApplicationStatus = (id, status) => {
+  const applications = readLocalApplications();
+  const index = applications.findIndex((application) => String(application.id) === String(id));
+
+  if (index === -1) {
+    throw new Error("Application was not found in this browser.");
+  }
+
+  const updatedApplication = {
+    ...applications[index],
+    status: normalizeApplicationStatus(status),
+    updatedAt: new Date().toISOString(),
+  };
+  const nextApplications = [...applications];
+  nextApplications[index] = updatedApplication;
+  writeLocalApplications(nextApplications);
+
+  return updatedApplication;
+};
+
+const updateLocalApplication = (id, payload = {}) => {
+  const currentUser = getStoredUser();
+
+  if (!currentUser?.id) {
+    throw new Error("Sign in before updating your application.");
+  }
+
+  const applications = readLocalApplications();
+  const index = applications.findIndex((application) => String(application.id) === String(id));
+
+  if (index === -1) {
+    throw new Error("Application was not found in this browser.");
+  }
+
+  const existingApplication = applications[index];
+  const canUpdate =
+    String(existingApplication.userId) === String(currentUser.id) ||
+    currentUser.role === "admin";
+
+  if (!canUpdate) {
+    throw new Error("You can only update your own applications.");
+  }
+
+  const data = applicationPayload(payload);
+  const cv = readMyLocalCv();
+  const updatedApplication = normalizeApplication({
+    ...existingApplication,
+    ...cvSnapshot(cv, currentUser),
+    coverLetter:
+      data.coverLetter !== undefined || data.cover_letter !== undefined
+        ? safeText(data.coverLetter || data.cover_letter)
+        : existingApplication.coverLetter,
+    updatedAt: new Date().toISOString(),
+  });
+  const nextApplications = [...applications];
+  nextApplications[index] = updatedApplication;
+  writeLocalApplications(nextApplications);
+
+  return updatedApplication;
+};
+
+const deleteLocalApplication = (id) => {
+  const applications = readLocalApplications();
+  const nextApplications = applications.filter((application) => {
+    return String(application.id) !== String(id);
+  });
+
+  writeLocalApplications(nextApplications);
+};
+
+const shouldUseLocalFallback = (error) => {
+  if (!hasBackendApi()) return true;
+  if (error instanceof SyntaxError || error instanceof TypeError) return true;
+
+  const message = error instanceof Error ? error.message : String(error || "");
+  const status = error?.status;
+
+  if (/failed to fetch|networkerror|unexpected token|proxy error/i.test(message)) {
+    return true;
+  }
+
+  if (status === 404 || status === 405) {
+    return /route not found|method not allowed|request failed/i.test(message);
+  }
+
+  if (status >= 500 && /request failed/i.test(message)) {
+    return true;
+  }
+
+  return false;
 };
 
 const getJobsArrayFromResponse = (data) => {
@@ -536,7 +1104,9 @@ export const apiRequest = async (path, options = {}) => {
   const response = await fetch(apiUrl(path), options);
 
   if (!response.ok) {
-    throw new Error(await readApiError(response));
+    const error = new Error(await readApiError(response));
+    error.status = response.status;
+    throw error;
   }
 
   return response.json();
@@ -562,8 +1132,11 @@ const buildJobsUrl = ({ baseUrl, search = "", category = "", limit = 40 }) => {
 };
 
 const getJobIdentity = (job = {}) => {
-  const external = safeText(job.id).trim();
-  if (external) return external.toLowerCase();
+  const externalId = safeText(job.externalId || job.id).trim();
+  const source = safeText(job.source).trim().toLowerCase();
+
+  if (externalId && source) return `${source}:${externalId}`.toLowerCase();
+  if (externalId) return externalId.toLowerCase();
 
   return [job.company, job.title, job.location]
     .map((value) => safeText(value).trim().toLowerCase())
@@ -587,7 +1160,7 @@ const mergeJobs = (jobGroups = [], limit = 40) => {
     merged.push(normalized);
   });
 
-  return merged.slice(0, Number(limit) || 40);
+  return sortJobsByFreshness(merged).slice(0, Number(limit) || 40);
 };
 
 export const fetchJobs = async ({
@@ -601,12 +1174,6 @@ export const fetchJobs = async ({
 
   const urls = [
     buildJobsUrl({
-      baseUrl: apiUrl("/api/jobs"),
-      search: finalSearch,
-      category,
-      limit,
-    }),
-    buildJobsUrl({
       baseUrl: REMOTIVE_API_URL,
       search: finalSearch,
       category,
@@ -614,13 +1181,27 @@ export const fetchJobs = async ({
     }),
   ];
 
+  if (hasBackendApi()) {
+    urls.unshift(
+      buildJobsUrl({
+        baseUrl: apiUrl("/api/jobs"),
+        search: finalSearch,
+        category,
+        limit,
+      })
+    );
+  }
+
   const results = await Promise.allSettled(
     urls.map((url) => fetchFromUrl(url, timeout))
   );
 
-  const jobGroups = results
+  const jobGroups = [
+    readLocalJobs(),
+    ...results
     .filter((result) => result.status === "fulfilled")
-    .map((result) => getJobsArrayFromResponse(result.value));
+    .map((result) => getJobsArrayFromResponse(result.value)),
+  ];
 
   const mergedJobs = mergeJobs(jobGroups, limit);
 
@@ -667,112 +1248,281 @@ export const toggleApiKey = async (id) => {
 };
 
 export const createJob = async (payload) => {
-  const data = await apiRequest("/api/jobs", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify(payload),
-  });
+  if (!hasBackendApi()) return createLocalJob(payload);
 
-  return data?.data ? normalizeJob(data.data) : data;
+  try {
+    const data = await apiRequest("/api/jobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    return data?.data ? normalizeJob(data.data) : data;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return createLocalJob(payload);
+    throw error;
+  }
 };
 
 export const updateJob = async (id, payload) => {
-  const data = await apiRequest(`/api/jobs/${id}`, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify(payload),
-  });
+  if (isLocalJobId(id) || !hasBackendApi()) return updateLocalJob(id, payload);
 
-  return data?.data ? normalizeJob(data.data) : data;
+  try {
+    const data = await apiRequest(`/api/jobs/${id}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    return data?.data ? normalizeJob(data.data) : data;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return updateLocalJob(id, payload);
+    throw error;
+  }
 };
 
 export const deleteJob = async (id) => {
-  return apiRequest(`/api/jobs/${id}`, {
-    method: "DELETE",
-    headers: authHeaders(),
-  });
+  if (isLocalJobId(id) || !hasBackendApi()) {
+    deleteLocalJob(id);
+    return { message: "Job deleted successfully" };
+  }
+
+  try {
+    return await apiRequest(`/api/jobs/${id}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) {
+      deleteLocalJob(id);
+      return { message: "Job deleted successfully" };
+    }
+
+    throw error;
+  }
 };
 
 export const fetchMyJobs = async () => {
-  const data = await apiRequest("/api/jobs/mine", {
-    headers: authHeaders(),
-  });
+  const localJobs = readMyLocalJobs();
 
-  return getJobsArrayFromResponse(data).map(normalizeJob);
+  if (!hasBackendApi()) return localJobs;
+
+  try {
+    const data = await apiRequest("/api/jobs/mine", {
+      headers: authHeaders(),
+    });
+
+    return mergeJobs([localJobs, getJobsArrayFromResponse(data)], 200);
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return localJobs;
+    throw error;
+  }
 };
 
-export const applyToJob = async (jobId, coverLetter = "") => {
-  return apiRequest("/api/applications", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify({ jobId, coverLetter }),
-  });
+export const applyToJob = async (jobOrId, coverLetter = "") => {
+  const jobId = typeof jobOrId === "object" ? jobOrId?.id : jobOrId;
+  const payload = applicationPayload(coverLetter);
+  const requestBody = {
+    ...payload,
+    jobId,
+    coverLetter: safeText(payload.coverLetter || payload.cover_letter),
+  };
+
+  if (isLocalJobId(jobId) || !hasBackendApi()) {
+    const application = createLocalApplication(jobOrId, payload);
+    return {
+      message: "Application submitted successfully",
+      data: application,
+    };
+  }
+
+  try {
+    const response = await apiRequest("/api/applications", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    return response?.data
+      ? { ...response, data: normalizeApplication(response.data) }
+      : response;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) {
+      const application = createLocalApplication(jobOrId, payload);
+      return {
+        message: "Application submitted successfully",
+        data: application,
+      };
+    }
+
+    throw error;
+  }
 };
 
 export const fetchMyApplications = async () => {
-  const data = await apiRequest("/api/applications/my", {
-    headers: authHeaders(),
-  });
+  if (!hasBackendApi()) return readMyLocalApplications();
 
-  return data?.data || [];
+  try {
+    const data = await apiRequest("/api/applications/my", {
+      headers: authHeaders(),
+    });
+
+    return (data?.data || []).map(normalizeApplication);
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return readMyLocalApplications();
+    throw error;
+  }
 };
 
 export const fetchApplications = async () => {
-  const data = await apiRequest("/api/applications", {
-    headers: authHeaders(),
-  });
+  if (!hasBackendApi()) return readVisibleLocalApplications();
 
-  return data?.data || [];
+  try {
+    const data = await apiRequest("/api/applications", {
+      headers: authHeaders(),
+    });
+
+    return (data?.data || []).map(normalizeApplication);
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return readVisibleLocalApplications();
+    throw error;
+  }
+};
+
+export const updateApplication = async (id, payload = {}) => {
+  if (String(id || "").startsWith("local-application-") || !hasBackendApi()) {
+    return updateLocalApplication(id, payload);
+  }
+
+  const data = applicationPayload(payload);
+
+  try {
+    const response = await apiRequest(`/api/applications/${id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+      },
+      body: JSON.stringify(data),
+    });
+
+    return response?.data ? normalizeApplication(response.data) : normalizeApplication(response);
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return updateLocalApplication(id, data);
+    throw error;
+  }
 };
 
 export const updateApplicationStatus = async (id, status) => {
-  const data = await apiRequest(`/api/applications/${id}/status`, {
-    method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify({ status }),
-  });
+  if (String(id || "").startsWith("local-application-") || !hasBackendApi()) {
+    return updateLocalApplicationStatus(id, status);
+  }
 
-  return data?.data;
+  try {
+    const data = await apiRequest(`/api/applications/${id}/status`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+      },
+      body: JSON.stringify({ status }),
+    });
+
+    return data?.data ? normalizeApplication(data.data) : data;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return updateLocalApplicationStatus(id, status);
+    throw error;
+  }
 };
 
 export const deleteApplication = async (id) => {
-  return apiRequest(`/api/applications/${id}`, {
-    method: "DELETE",
-    headers: authHeaders(),
-  });
+  if (String(id || "").startsWith("local-application-") || !hasBackendApi()) {
+    deleteLocalApplication(id);
+    return { message: "Application deleted" };
+  }
+
+  try {
+    return await apiRequest(`/api/applications/${id}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) {
+      deleteLocalApplication(id);
+      return { message: "Application deleted" };
+    }
+
+    throw error;
+  }
 };
 
 export const fetchCv = async () => {
-  const data = await apiRequest("/api/cvs/me", {
-    headers: authHeaders(),
-  });
+  if (!hasBackendApi()) return readMyLocalCv();
 
-  return data?.data || null;
+  try {
+    const data = await apiRequest("/api/cvs/me", {
+      headers: authHeaders(),
+    });
+
+    return data?.data || null;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return readMyLocalCv();
+    throw error;
+  }
 };
 
 export const saveCv = async (payload) => {
-  const data = await apiRequest("/api/cvs", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify(payload),
-  });
+  if (!hasBackendApi()) return saveLocalCv(payload);
 
-  return data?.data;
+  const isFormData = isFormDataPayload(payload);
+
+  try {
+    const data = await apiRequest("/api/cvs", {
+      method: "POST",
+      headers: isFormData
+        ? authHeaders()
+        : {
+            "Content-Type": "application/json",
+            ...authHeaders(),
+          },
+      body: isFormData ? payload : JSON.stringify(payload),
+    });
+
+    return data?.data;
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) return saveLocalCv(payload);
+    throw error;
+  }
+};
+
+export const deleteCv = async () => {
+  if (!hasBackendApi()) {
+    deleteLocalCv();
+    return { message: "CV deleted" };
+  }
+
+  try {
+    return await apiRequest("/api/cvs/me", {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+  } catch (error) {
+    if (shouldUseLocalFallback(error)) {
+      deleteLocalCv();
+      return { message: "CV deleted" };
+    }
+
+    throw error;
+  }
 };
 
 export const fetchAdminOverview = async () => {
@@ -862,9 +1612,14 @@ export const getJobById = (id, jobs = DEMO_JOBS) => {
 export const fetchJobById = async (id) => {
   if (!id) return null;
 
+  const localJob = readLocalJobs().find((job) => String(job.id) === String(id));
+  if (localJob) return localJob;
+
   const demoJob = getJobById(id);
 
   try {
+    if (!hasBackendApi()) return demoJob;
+
     const data = await fetchFromUrl(apiUrl(`/api/jobs/${id}`));
 
     if (data?.data) {

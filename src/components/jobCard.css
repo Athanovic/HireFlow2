@@ -134,6 +134,13 @@
   font-weight: 900;
 }
 
+.job-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
 .job-card__apply {
   min-height: 44px;
   border: 1px solid var(--border-strong);
@@ -141,6 +148,16 @@
   background: var(--blue-soft);
   color: var(--blue);
   padding: 0 22px;
+  font-weight: 900;
+}
+
+.job-card__remove {
+  min-height: 44px;
+  border: 1px solid rgba(220, 38, 38, 0.32);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--red);
+  padding: 0 18px;
   font-weight: 900;
 }
 

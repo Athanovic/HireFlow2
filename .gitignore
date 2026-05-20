@@ -89,6 +89,7 @@ pnpm-debug.log*
 data/
 backend/data/
 backend/uploads/
+backend_flask/instance/
 
 # Misc
 .cache

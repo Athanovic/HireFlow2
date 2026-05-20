@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useAuth } from "../context/AuthContext";
-import { applyToJob, openApplyUrl } from "../services/api";
+import { openApplyUrl } from "../services/api";
 
 function initials(name = "HF") {
   return name
@@ -15,7 +15,7 @@ function titleCase(value = "") {
   return value.replace(/-/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function JobDetails({ job, onBack, isSaved, onSave, onNavigate }) {
+function JobDetails({ job, onBack, isSaved, onSave, onNavigate, onApply }) {
   const { isAuthenticated } = useAuth();
   const [message, setMessage] = useState("");
 
@@ -40,15 +40,11 @@ function JobDetails({ job, onBack, isSaved, onSave, onNavigate }) {
 
     if (job.source !== "local") {
       openApplyUrl(job);
+      setMessage("Opened the external application link.");
       return;
     }
 
-    try {
-      await applyToJob(job.id, `I am interested in ${job.title} at ${job.company}.`);
-      setMessage("Application submitted.");
-    } catch (error) {
-      setMessage(error.message);
-    }
+    onApply?.(job);
   };
 
   return (
@@ -67,7 +63,7 @@ function JobDetails({ job, onBack, isSaved, onSave, onNavigate }) {
             <span>{job.location || "Remote"}</span>
             <span>{titleCase(job.jobType || "remote")}</span>
             {job.postedAt && <span>{job.postedAt}</span>}
-            {job.source && <span>via {job.source}</span>}
+            {(job.sourceName || job.source) && <span>via {job.sourceName || job.source}</span>}
           </div>
 
           <h2>About the role</h2>
@@ -108,7 +104,7 @@ function JobDetails({ job, onBack, isSaved, onSave, onNavigate }) {
             </div>
             <div>
               <dt>Source</dt>
-              <dd>{job.source || "HireFlow"}</dd>
+              <dd>{job.sourceName || job.source || "HireFlow"}</dd>
             </div>
           </dl>
         </aside>

@@ -1,6 +1,14 @@
 import JobCard from "./JobCard";
 
-function JobList({ jobs = [], savedIds, onSave, onSelect, onApply }) {
+function JobList({
+  jobs = [],
+  savedIds,
+  onSave,
+  onSelect,
+  onApply,
+  onDelete,
+  canDeleteJob,
+}) {
   if (jobs.length === 0) {
     return (
       <div className="empty-state">
@@ -22,6 +30,8 @@ function JobList({ jobs = [], savedIds, onSave, onSelect, onApply }) {
           onSave={onSave}
           onSelect={onSelect}
           onApply={onApply}
+          onDelete={onDelete}
+          canDelete={canDeleteJob?.(job)}
         />
       ))}
     </div>

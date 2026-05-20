@@ -18,7 +18,15 @@ function titleCase(value = "") {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function JobCard({ job, isSaved = false, onSave, onSelect, onApply }) {
+function JobCard({
+  job,
+  isSaved = false,
+  onSave,
+  onSelect,
+  onApply,
+  onDelete,
+  canDelete = false,
+}) {
   if (!job) return null;
 
   const company = job.company || "Unknown Company";
@@ -80,9 +88,16 @@ function JobCard({ job, isSaved = false, onSave, onSelect, onApply }) {
 
       <div className="job-card__bottom">
         <span className="job-card__salary">{job.salary || "Salary shared after intro"}</span>
-        <button className="job-card__apply" type="button" onClick={() => onApply?.(job)}>
-          Apply
-        </button>
+        <div className="job-card__actions">
+          {canDelete && (
+            <button className="job-card__remove" type="button" onClick={() => onDelete?.(job)}>
+              Remove
+            </button>
+          )}
+          <button className="job-card__apply" type="button" onClick={() => onApply?.(job)}>
+            Apply
+          </button>
+        </div>
       </div>
     </article>
   );

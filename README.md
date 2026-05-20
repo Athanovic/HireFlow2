@@ -114,6 +114,18 @@ Optional frontend value for a hosted backend:
 VITE_API_BASE_URL=https://your-backend.example.com
 ```
 
+## Vercel Deployment
+
+Vercel can deploy the React app as a static Vite project:
+
+```text
+Framework preset: Vite
+Build command: npm run build
+Output directory: dist
+```
+
+The app is Vercel-safe without a hosted Flask backend. In that mode, recruiter signup/login and posted jobs use browser storage, posted jobs appear immediately in the job feed, owners can remove them from the feed, and public Remotive jobs are merged into the list. To use the Flask API for shared auth and database-backed CRUD, deploy the backend separately and set `VITE_API_BASE_URL` in Vercel before building.
+
 ## Main API Routes
 
 Auth:
